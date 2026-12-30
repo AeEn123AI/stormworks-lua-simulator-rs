@@ -7,6 +7,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use stormworks_lua_simulator_rs::live::{LiveMode, LiveServer, bridge_script};
+use stormworks_lua_simulator_rs::screen::{DrawCall, Shape};
 use stormworks_lua_simulator_rs::sim::{Config, LogLevel, Simulator};
 
 const USER_SCRIPT: &str = r#"
@@ -188,4 +189,114 @@ fn server_binds_localhost_only() {
             );
         }
     }
+}
+
+const DRAWING_SCRIPT: &str = r#"
+n = 0
+function onTick() n = input.getNumber(1) end
+function onDraw()
+    local w, h = screen.getWidth(), screen.getHeight()
+    screen.setMapColorOcean(10, 20, 30)
+    screen.drawMap(1234.5, -987.25, 2.5)
+    screen.setColor(20, 30, 40, 128)
+    screen.drawClear()
+    screen.drawRect(1, 2, w - 3, h - 4)
+    screen.setColor(255, 0, 0)
+    screen.drawRectF(0.5, 1.25, 3, 4)
+    screen.drawLine(0, 0, w, h)
+    screen.drawCircle(16, 16, 5)
+    screen.drawCircleF(16, 16, 3)
+    screen.drawTriangle(1, 2, 3, 4, 5, 6)
+    screen.drawTriangleF(-1, -2, 3, 4, 5, 6)
+    screen.drawText(1, 1, "100%, a|b; 'q'\n\195\169")
+    screen.drawText(1, 9, 42)
+    screen.drawText(1, 9, "")
+    screen.drawTextBox(0, 0, w, h, "1e5", 0, 1)
+    screen.drawText(2, 20, string.format("%d", n))
+end
+"#;
+
+/// Like `run_until`, with a 96x64 monitor on the game side and the GUI's drawing in between.
+fn run_with_monitor(
+    game: &mut Simulator,
+    user: &mut Simulator,
+    server: &LiveServer,
+    done: impl Fn(&[DrawCall], &[DrawCall]) -> bool,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        game.tick().unwrap();
+        let shown = game.draw(96, 64).unwrap();
+        let status = server.status();
+        user.set_inputs(&status.inputs);
+        user.tick().unwrap();
+        let (w, h) = status.monitor.unwrap_or((32, 32));
+        let wanted = user.draw(w, h).unwrap();
+        server.set_frame(&wanted);
+        if done(&shown, &wanted) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+#[test]
+fn monitor_is_mirrored() {
+    let server = LiveServer::start(0, LiveMode::Proxy).unwrap();
+    let mut game = game_side(server.port());
+    let mut user = Simulator::new(Config::default()).unwrap();
+    user.load(DRAWING_SCRIPT, "draw.lua").unwrap();
+
+    // Exactly the same draw calls, made for the in-game monitor's size.
+    let same = |shown: &[DrawCall], wanted: &[DrawCall]| shown.len() == 14 && shown == wanted;
+    let ok = run_with_monitor(&mut game, &mut user, &server, same);
+    assert!(
+        ok,
+        "shown: {:#?}\nlog: {:?}",
+        game.draw(96, 64),
+        game.take_log()
+    );
+    assert_eq!(server.status().monitor, Some((96, 64)));
+
+    // A change in the game's inputs shows up on its monitor.
+    game.with_inputs(|i| i.numbers[0] = 77.0);
+    let has_77 = |shown: &[DrawCall], _: &[DrawCall]| matches!(shown.last().map(|c| &c.shape), Some(Shape::Text { text, .. }) if text == "77");
+    assert!(run_with_monitor(&mut game, &mut user, &server, has_77));
+    assert!(game.take_log().is_empty());
+
+    // Observe mode blanks the monitor, and so does losing the simulator.
+    let blank = |shown: &[DrawCall], _: &[DrawCall]| shown.is_empty();
+    server.set_mode(LiveMode::Observe);
+    assert!(run_with_monitor(&mut game, &mut user, &server, blank));
+    server.set_mode(LiveMode::Proxy);
+    assert!(run_with_monitor(&mut game, &mut user, &server, same));
+    drop(server);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !game.draw(96, 64).unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "monitor still on");
+        game.tick().unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn no_frames_without_a_monitor() {
+    let server = LiveServer::start(0, LiveMode::Proxy).unwrap();
+    let mut user = Simulator::new(Config::default()).unwrap();
+    user.load(DRAWING_SCRIPT, "draw.lua").unwrap();
+    server.set_frame(&user.draw(96, 64).unwrap());
+    let get = |query: &str| {
+        raw(
+            server.port(),
+            format!("GET /sw?{query} HTTP/1.0\r\n\r\n").as_bytes(),
+        )
+    };
+    assert!(get("s=1&l=0&b=&n=").ends_with("\r\n\r\n1;L;;"));
+    let with = get("s=2&l=0&w=96&h=64&d=&b=&n=");
+    let frame = with.split("2;L;;;").nth(1).expect("a frame");
+    let (id, commands) = frame.split_once(';').unwrap();
+    assert!(commands.contains("|L0,0,96,64|"), "{commands}");
+    // Already showing it: not sent again.
+    assert!(get(&format!("s=3&l=0&w=96&h=64&d={id}&b=&n=")).ends_with("3;L;;"));
 }

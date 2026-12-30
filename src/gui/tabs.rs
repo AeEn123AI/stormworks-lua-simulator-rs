@@ -41,13 +41,16 @@ impl egui_dock::TabViewer for Viewer<'_> {
 fn screen_tab(app: &mut AppState, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label(tr("screen-monitor"));
-        egui::ComboBox::from_id_salt("monitor-size")
-            .selected_text(app.monitor.to_string())
-            .show_ui(ui, |ui| {
-                for size in MONITOR_SIZES {
-                    ui.selectable_value(&mut app.monitor, size, size.to_string());
-                }
-            });
+        // A mirrored in-game monitor decides the size.
+        ui.add_enabled_ui(!app.mirroring(), |ui| {
+            egui::ComboBox::from_id_salt("monitor-size")
+                .selected_text(app.monitor.to_string())
+                .show_ui(ui, |ui| {
+                    for size in MONITOR_SIZES {
+                        ui.selectable_value(&mut app.monitor, size, size.to_string());
+                    }
+                });
+        });
         ui.checkbox(&mut app.touch_enabled, tr("screen-touch"))
             .on_hover_text(tr("screen-touch-tip"));
         ui.checkbox(&mut app.color_correction, tr("screen-color-correction"))
@@ -454,6 +457,11 @@ fn live_tab(app: &mut AppState, ui: &mut egui::Ui) {
         )
         .on_hover_text(tr("live-mode-observe-tip"));
     });
+    ui.add_enabled(
+        app.live_mode == LiveMode::Proxy,
+        egui::Checkbox::new(&mut app.live_mirror, tr("live-mirror")),
+    )
+    .on_hover_text(tr("live-mirror-tip"));
     ui.horizontal(|ui| {
         if ui
             .button(tr("live-copy"))
@@ -503,6 +511,30 @@ fn live_tab(app: &mut AppState, ui: &mut egui::Ui) {
                 None => ui.label("-"),
             }
             .on_hover_text(tr("live-lag-tip"));
+            ui.end_row();
+            ui.label(tr("live-monitor"));
+            match st.monitor.filter(|_| st.connected()) {
+                Some((w, h)) => {
+                    let args = [
+                        ("width", w.to_string()),
+                        ("height", h.to_string()),
+                        ("bytes", st.frame_bytes.to_string()),
+                    ];
+                    if !app.mirroring() {
+                        ui.label(tr_args("live-monitor-off", &args));
+                    } else if st.frame_truncated {
+                        ui.colored_label(
+                            Color32::from_rgb(230, 180, 70),
+                            tr_args("live-monitor-truncated", &args),
+                        );
+                    } else {
+                        ui.label(tr_args("live-monitor-value", &args));
+                    }
+                }
+                None => {
+                    ui.label(tr("live-monitor-none"));
+                }
+            }
             ui.end_row();
             ui.label(tr("live-last-contact"));
             match st.last_contact {

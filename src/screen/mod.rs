@@ -34,6 +34,22 @@ pub struct MapColors {
     pub gravel: Rgba,
 }
 
+impl MapColors {
+    /// All colours from ocean to gravel, in field order.
+    pub fn as_array(&self) -> [Rgba; 8] {
+        [
+            self.ocean,
+            self.shallows,
+            self.land,
+            self.grass,
+            self.sand,
+            self.snow,
+            self.rock,
+            self.gravel,
+        ]
+    }
+}
+
 impl Default for MapColors {
     /// Ocean to snow are the defaults used by Pony IDE (lua.flaffipony.rocks).
     /// Rock and gravel are made up: I could not find the game's defaults for them.
@@ -136,6 +152,13 @@ impl MonitorSize {
         Self { blocks_w, blocks_h }
     }
 
+    /// The size with exactly this many pixels, if there is one.
+    pub fn from_pixels(width: u32, height: u32) -> Option<Self> {
+        let whole = |px: u32| px > 0 && px <= 1024 && px.is_multiple_of(PIXELS_PER_BLOCK);
+        (whole(width) && whole(height))
+            .then(|| Self::new(width / PIXELS_PER_BLOCK, height / PIXELS_PER_BLOCK))
+    }
+
     pub fn width(&self) -> u32 {
         self.blocks_w * PIXELS_PER_BLOCK
     }
@@ -201,5 +224,11 @@ mod tests {
         assert_eq!(MonitorSize::parse("96x64"), Some(MonitorSize::new(3, 2)));
         assert_eq!(MonitorSize::parse("0x2"), None);
         assert_eq!(MonitorSize::parse("100x64"), None);
+        assert_eq!(
+            MonitorSize::from_pixels(288, 160),
+            Some(MonitorSize::new(9, 5))
+        );
+        assert_eq!(MonitorSize::from_pixels(0, 32), None);
+        assert_eq!(MonitorSize::from_pixels(33, 32), None);
     }
 }

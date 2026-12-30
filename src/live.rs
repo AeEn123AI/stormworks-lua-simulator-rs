@@ -8,14 +8,18 @@
 //!
 //! Wire format (all ASCII, no URL escaping needed):
 //!
-//! request path: `/sw?s=<seq>&l=<lag>&b=<bools>&n=<numbers>`
+//! request path: `/sw?s=<seq>&l=<lag>[&w=<width>&h=<height>&d=<frame id>]&b=<bools>&n=<numbers>`
 //! - `seq`: request counter, `lag`: round trip of the previous request in game ticks
 //! - `bools`: one `0`/`1` per channel starting at channel 1, trailing zeros dropped
 //! - `numbers`: comma separated, channel 1 first, `""` for 0, trailing empty fields dropped,
 //!   formatted with `%.9g` (enough digits for any 32-bit float), `e+` written as `e`
+//! - `width`, `height`: size in pixels of the monitor the bridge draws on, `frame id`: the frame
+//!   it is showing. Only sent while the game is drawing a monitor.
 //!
-//! reply body: `<seq>;<mode>;<bools>;<numbers>` with mode `L` (live: write outputs) or
-//! `O` (observe only: the bridge leaves its outputs off). Same encodings as above.
+//! reply body: `<seq>;<mode>;<bools>;<numbers>[;<frame id>;<draw commands>]` with mode `L` (live:
+//! write outputs) or `O` (observe only: the bridge leaves its outputs off). Same encodings as
+//! above. The frame is only sent to a bridge that has a monitor and shows a different frame, see
+//! [`frame`] for the commands.
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -25,7 +29,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::screen::DrawCall;
 use crate::sim::{CHANNEL_COUNT, Composite};
+
+pub mod frame;
+
+use frame::{EncodedFrame, FrameEncoder};
 
 pub const DEFAULT_PORT: u16 = 52700;
 /// The bridge script, with `PORT = 52700` on its own line.
@@ -58,6 +67,17 @@ pub struct BridgeRequest {
     /// Round trip of the previous request, in game ticks, as measured by the bridge.
     pub lag_ticks: i64,
     pub inputs: Composite,
+    /// The in-game monitor, if one is being drawn.
+    pub monitor: Option<BridgeMonitor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeMonitor {
+    /// Size in pixels.
+    pub width: u32,
+    pub height: u32,
+    /// The frame the bridge is showing, empty if none.
+    pub frame_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,16 +170,28 @@ pub fn parse_request(path: &str) -> Result<BridgeRequest, ProtoError> {
         seq: 0,
         lag_ticks: 0,
         inputs: Composite::default(),
+        monitor: None,
     };
+    let (mut width, mut height, mut frame_id) = (0, 0, String::new());
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         match k {
             "s" => req.seq = v.parse().map_err(|_| ProtoError::BadField("s"))?,
             "l" => req.lag_ticks = v.parse().map_err(|_| ProtoError::BadField("l"))?,
+            "w" => width = v.parse().map_err(|_| ProtoError::BadField("w"))?,
+            "h" => height = v.parse().map_err(|_| ProtoError::BadField("h"))?,
+            "d" => frame_id = v.to_owned(),
             "b" => req.inputs.bools = decode_bools(v)?,
             "n" => req.inputs.numbers = decode_numbers(v)?,
             _ => {}
         }
+    }
+    if width > 0 && height > 0 {
+        req.monitor = Some(BridgeMonitor {
+            width,
+            height,
+            frame_id,
+        });
     }
     Ok(req)
 }
@@ -172,6 +204,14 @@ pub fn encode_reply(seq: u64, mode: LiveMode, outputs: &Composite) -> String {
             encode_numbers(&outputs.numbers)
         ),
         LiveMode::Observe => format!("{seq};O;;"),
+    }
+}
+
+/// What to add to the reply for the monitor: nothing if there is none or its frame is current.
+fn encode_frame(monitor: Option<&BridgeMonitor>, frame: &EncodedFrame) -> String {
+    match monitor {
+        Some(m) if m.frame_id != frame.id => format!(";{};{}", frame.id, frame.commands),
+        _ => String::new(),
     }
 }
 
@@ -201,6 +241,12 @@ pub struct LiveStatus {
     pub received: u64,
     pub malformed: u64,
     pub last_malformed: Option<String>,
+    /// Size in pixels of the in-game monitor, if the last request came with one.
+    pub monitor: Option<(u32, u32)>,
+    /// Length of the current frame's draw commands.
+    pub frame_bytes: usize,
+    /// The current frame was too long and has been cut off.
+    pub frame_truncated: bool,
 }
 
 impl LiveStatus {
@@ -216,6 +262,8 @@ struct Shared {
     recent: VecDeque<Instant>,
     outputs: Composite,
     mode: LiveMode,
+    encoder: FrameEncoder,
+    frame: EncodedFrame,
 }
 
 /// HTTP server for the bridge. Binds to 127.0.0.1 only. Stops when dropped.
@@ -262,6 +310,15 @@ impl LiveServer {
 
     pub fn set_outputs(&self, outputs: &Composite) {
         self.shared.lock().unwrap().outputs = outputs.clone();
+    }
+
+    /// Set what the in-game monitor should show. An empty frame blanks it.
+    pub fn set_frame(&self, frame: &[DrawCall]) {
+        let mut sh = self.shared.lock().unwrap();
+        let encoded = sh.encoder.encode(frame);
+        sh.status.frame_bytes = encoded.commands.len();
+        sh.status.frame_truncated = encoded.truncated;
+        sh.frame = encoded;
     }
 
     pub fn set_mode(&self, mode: LiveMode) {
@@ -352,7 +409,13 @@ fn handle(mut stream: TcpStream, shared: &Mutex<Shared>) {
             st.lag_ticks = Some(req.lag_ticks);
             st.seq = req.seq;
             st.received += 1;
-            let body = encode_reply(req.seq, sh.mode, &sh.outputs);
+            st.monitor = req.monitor.as_ref().map(|m| (m.width, m.height));
+            let mut body = encode_reply(req.seq, sh.mode, &sh.outputs);
+            body += &match sh.mode {
+                LiveMode::Proxy => encode_frame(req.monitor.as_ref(), &sh.frame),
+                // The bridge draws nothing in this mode, like its other outputs.
+                LiveMode::Observe => encode_frame(req.monitor.as_ref(), &EncodedFrame::default()),
+            };
             drop(sh);
             respond(&mut stream, "200 OK", &body);
         }
@@ -441,6 +504,24 @@ mod tests {
     }
 
     #[test]
+    fn frames_are_only_sent_when_needed() {
+        let r = parse_request("/sw?s=1&l=0&w=96&h=64&d=abc&b=&n=").unwrap();
+        let m = r.monitor.unwrap();
+        assert_eq!((m.width, m.height, m.frame_id.as_str()), (96, 64, "abc"));
+        let mut frame = EncodedFrame {
+            id: "12".into(),
+            commands: "C".into(),
+            truncated: false,
+        };
+        assert_eq!(encode_frame(Some(&m), &frame), ";12;C");
+        frame.id = "abc".into();
+        assert_eq!(encode_frame(Some(&m), &frame), "");
+        // Bridges without a monitor (or from before mirroring) get the short reply.
+        assert_eq!(parse_request("/sw?s=1&l=0&b=&n=").unwrap().monitor, None);
+        assert_eq!(encode_frame(None, &frame), "");
+    }
+
+    #[test]
     fn malformed_requests_are_rejected() {
         for bad in [
             "/other",
@@ -450,6 +531,7 @@ mod tests {
             "/sw?n=1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33",
             "/sw?n=abc",
             "/sw?l=1.5",
+            "/sw?w=-1&h=32",
         ] {
             assert!(parse_request(bad).is_err(), "{bad}");
         }

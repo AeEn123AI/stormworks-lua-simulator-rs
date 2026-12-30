@@ -99,6 +99,8 @@ pub(crate) struct AppState {
     pub live_enabled: bool,
     pub live_port: u16,
     pub live_mode: LiveMode,
+    /// Show the script's drawing on the in-game monitor and follow its size.
+    pub live_mirror: bool,
     live_server: Option<LiveServer>,
     pub live_status: LiveStatus,
     pub live_error: Option<String>,
@@ -151,6 +153,7 @@ impl AppState {
                 opts.live_port
             },
             live_mode: opts.live_mode,
+            live_mirror: true,
             live_server: None,
             live_status: LiveStatus::default(),
             live_error: None,
@@ -347,6 +350,22 @@ impl AppState {
             }
         }
         self.live_status = status;
+        if self.mirroring()
+            && let Some(size) = self
+                .live_status
+                .monitor
+                .and_then(|(w, h)| MonitorSize::from_pixels(w, h))
+        {
+            self.monitor = size;
+        }
+    }
+
+    /// The script's drawing is being shown on an in-game monitor.
+    pub fn mirroring(&self) -> bool {
+        self.live_mirror
+            && self.live_mode == LiveMode::Proxy
+            && self.live_connected()
+            && self.live_status.monitor.is_some()
     }
 
     fn running(&self) -> bool {
@@ -413,17 +432,25 @@ impl AppState {
         let opts = RenderOptions {
             color_correction: self.color_correction,
         };
+        let mut mirrored = Vec::new();
         if self.running() {
             let sim = self.sim.as_mut().unwrap();
             let result = sim.draw(w, h);
             let log = sim.take_log();
             self.push_log(log);
             match result {
-                Ok(frame) => self.canvas = self.renderer.render(&frame, w, h, opts),
+                Ok(frame) => {
+                    self.canvas = self.renderer.render(&frame, w, h, opts);
+                    mirrored = frame;
+                }
                 Err(e) => self.status = Status::Error(e),
             }
         } else if self.canvas.width != w || self.canvas.height != h {
             self.canvas = Canvas::new(w, h);
+        }
+        if let Some(server) = &self.live_server {
+            // Blank if mirroring is off or no script is running.
+            server.set_frame(if self.mirroring() { &mirrored } else { &[] });
         }
         let image =
             egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &self.canvas.pixels);

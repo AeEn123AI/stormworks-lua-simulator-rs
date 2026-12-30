@@ -119,6 +119,13 @@ live-mode-proxy = Live I/O
 live-mode-proxy-tip = Run your script on the game's inputs and send its outputs back to the bridge
 live-mode-observe = Observe only
 live-mode-observe-tip = Only receive and plot the game's inputs. The bridge keeps its outputs off.
+live-mirror = Mirror monitor
+live-mirror-tip = Show what your script draws on the in-game monitor wired to the bridge, and use that monitor's size here
+live-monitor = In-game monitor
+live-monitor-value = { $width }x{ $height }, mirrored ({ $bytes } bytes per frame)
+live-monitor-truncated = { $width }x{ $height }, frame too long: some draw calls are left out
+live-monitor-off = { $width }x{ $height }, not mirrored
+live-monitor-none = none
 live-copy = Copy bridge script
 live-copy-tip = Copies examples/live_bridge.lua with this port filled in. Paste it into a Lua block in the game.
 live-copied = Copied to the clipboard
@@ -142,5 +149,5 @@ live-howto-title = How to use
 live-howto = 1. Tick "Run live server" and press "Copy bridge script".
     2. In the game, paste it into a Lua block where your script would go. Wire the composite your script reads into the block's input and use the block's output.
     3. Spawn the vehicle. The status turns green and your script (loaded here) runs on the live data.
-    Timing: your script still ticks 60 times a second here, using the newest inputs it has. Inputs and outputs travel by HTTP, so they arrive a few ticks late (see "Round trip"). onDraw shows in this window, not on the in-game monitor. To use in-game touch, wire the monitor's composite into the bridge's input.
+    Timing: your script still ticks 60 times a second here, using the newest inputs it has. Inputs and outputs travel by HTTP, so they arrive a few ticks late (see "Round trip"). If a monitor is wired to the bridge's video output, it shows what your script draws. To use in-game touch, wire the monitor's composite into the bridge's input.
 live-inputs-title = Inputs received from the game
